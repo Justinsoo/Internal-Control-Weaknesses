@@ -1,0 +1,1261 @@
+---
+title: "Internal Control Weaknesses, Restatements, Earnings Management, and Analyst Forecasts"
+subtitle: "ACCT 3112 - Final Project - Group 32"
+author: "[So Yau Ting Justin, 3036239322] · [Ng Cheuk Yin, 3036269511]"
+date: "Nov 30, 2026"
+output:
+  pdf_document:
+    number_sections: true
+    toc: false
+    fig_caption: true
+    keep_tex: false
+fontsize: 11pt
+geometry: margin=1in
+linestretch: 1.15
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{dcolumn}
+  - \usepackage{float}
+  - \usepackage{threeparttable}
+  - \usepackage{makecell}
+  - \usepackage{longtable}
+  - \usepackage{caption}
+  - \captionsetup{font=small, labelfont=bf}
+  - \floatplacement{figure}{H}
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+bibliography: references.bib
+link-citations: true
+params:
+  data_source: "auto"
+  first_year: 2008
+  last_year: 2022
+  split_year: 2016
+  min_assets: 10
+---
+
+```{r setup, include = FALSE}
+
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = 'center', fig.width = 6.5, fig.height = 3.6,
+                      fig.pos = 'H', out.extra = '')
+library(tidyverse)
+library(lubridate)
+library(broom)
+library(lmtest)
+library(sandwich)
+library(stargazer)
+library(kableExtra)
+library(pROC)
+
+dir.create('data', showWarnings = FALSE)
+raw_names <- c('raw_funda', 'raw_ccm', 'raw_msf', 'raw_msi', 'raw_sox404',
+               'raw_restate', 'raw_ibeslink', 'raw_ibes')
+raw_files <- file.path('data', paste0(raw_names, '.rds'))
+need_pull <- params$data_source == 'wrds' ||
+  (params$data_source == 'auto' && !all(file.exists(raw_files)))
+extra_files <- file.path('data', c('raw_msenames.rds', 'raw_delist.rds'))
+need_extra <- params$data_source != 'cache' && !all(file.exists(extra_files)) &&
+  nzchar(Sys.getenv('WRDS_USER')) && nzchar(Sys.getenv('WRDS_PASS'))
+yes <- '\\multicolumn{1}{c}{Yes}'   # plain-text cell inside dcolumn tables
+theme_set(theme_bw(base_size = 10))
+
+winsorize <- function(x, p = 0.01) {
+  q <- quantile(x, c(p, 1 - p), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+fmt <- function(x, d = 3) formatC(x, format = 'f', digits = d, big.mark = ',')
+num <- function(x) formatC(x, format = 'd', big.mark = ',')
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = 'f', digits = d), '%')
+pv  <- function(p) ifelse(is.na(p), 'n/a',
+                          ifelse(p < 0.001, '< 0.001',
+                                 paste('=', formatC(p, format = 'f', digits = 3))))
+is_sig <- function(p) !is.na(p) & p < 0.10
+sig_text <- function(p) {
+  case_when(is.na(p) ~ 'not estimable in this sample',
+            p < 0.01 ~ 'statistically significant at the 1% level',
+            p < 0.05 ~ 'statistically significant at the 5% level',
+            p < 0.10 ~ 'statistically significant at the 10% level',
+            TRUE ~ 'not statistically significant at conventional levels')
+}
+
+sig_dir <- function(k, up, down) {
+  if (is.na(k['p'])) return('not estimable')
+  if (!is_sig(k['p'])) return('not significantly different')
+  paste('significantly', if (k['b'] > 0) up else down)
+}
+
+verdict <- function(k, h, predicted = 1) {
+  if (is.na(k['p'])) return(paste('cannot be used to evaluate', h))
+  if (!is_sig(k['p'])) return(paste('does not provide statistically reliable support for', h))
+  if (sign(k['b']) == predicted) paste('supports', h) else
+    paste('is significant but has the opposite sign to the one predicted by', h)
+}
+
+ct <- function(model, vc, term) {
+  co <- coeftest(model, vcov. = vc)
+  if (!term %in% rownames(co)) return(c(b = NA_real_, se = NA_real_, p = NA_real_))
+  c(b = unname(co[term, 1]), se = unname(co[term, 2]), p = unname(co[term, 4]))
+}
+
+sg <- function(models, vcs) {
+  cts <- map2(models, vcs, ~ coeftest(.x, vcov. = .y))
+  list(coef = map(cts, ~ .x[, 1]), se = map(cts, ~ .x[, 2]),
+       p = map(cts, ~ .x[, 4]))
+}
+
+cov_rows <- function(models, order, lookup) {
+  have <- unique(unlist(map(models, ~ names(coef(.x))[!is.na(coef(.x))])))
+  v <- order[order %in% have]
+  list(keep = paste0('^', v, '$'), labels = unname(lookup[v]))
+}
+
+check_unique <- function(df, what) {
+  d <- sum(duplicated(df[, c('gvkey', 'fyear')]))
+  if (d > 0) stop(what, ': ', d, ' duplicated gvkey-fyear rows')
+  invisible(df)
+}
+
+to_cik <- function(x) {
+  if (is.numeric(x)) return(suppressWarnings(as.integer(round(x))))
+  suppressWarnings(as.integer(gsub('[^0-9]', '', as.character(x))))
+}
+as_date_any <- function(x) {
+  if (inherits(x, 'POSIXt')) return(as.Date(x))
+  if (inherits(x, 'Date')) {
+    yr <- as.integer(format(x, '%Y'))
+    if (isTRUE(mean(yr > 2100, na.rm = TRUE) > 0.5)) {
+      x <- ymd(as.character(as.numeric(x)), quiet = TRUE)
+    }
+    return(x)
+  }
+  if (is.numeric(x)) {
+    if (isTRUE(median(x, na.rm = TRUE) > 1e7)) return(ymd(as.character(x), quiet = TRUE))
+    return(as.Date(x, origin = '1970-01-01'))
+  }
+  as.Date(parse_date_time(as.character(x), orders = c('Ymd', 'Ymd HMS', 'mdY', 'dmY'),
+                          quiet = TRUE))
+}
+```
+
+```{r wrds-creds, eval = need_pull || need_extra}
+
+#Log in first
+#Sys.setenv(WRDS_USER = "username")
+#Sys.setenv(WRDS_PASS = "password")
+
+wrds_user <- Sys.getenv('WRDS_USER')
+wrds_pass <- Sys.getenv('WRDS_PASS')
+if (!nzchar(wrds_user) || !nzchar(wrds_pass))
+  stop('Set WRDS_USER and WRDS_PASS (~/.Renviron or Sys.setenv()) before pulling from WRDS.')
+```
+
+```{r wrds-pull, eval = need_pull}
+
+library(DBI)
+library(RPostgres)
+
+wrds <- dbConnect(Postgres(),
+                  host = 'wrds-pgdata.wharton.upenn.edu', port = 9737,
+                  dbname = 'wrds', sslmode = 'require',
+                  user = wrds_user, password = wrds_pass)
+
+table_exists <- function(con, x) {
+  p <- strsplit(x, '.', fixed = TRUE)[[1]]
+  nrow(dbGetQuery(con, 'select 1 from information_schema.tables
+                        where table_schema = $1 and table_name = $2',
+                  params = list(p[1], p[2]))) > 0
+}
+
+first_table <- function(con, candidates, schema_pattern = NULL,
+                        table_patterns = NULL) {
+  for (x in candidates) if (table_exists(con, x)) return(x)
+  for (tp in table_patterns) {
+    hits <- dbGetQuery(con, "select table_schema || '.' || table_name as t
+                             from information_schema.tables
+                             where table_schema like $1 and table_name like $2
+                             order by 1", params = list(schema_pattern, tp))
+    if (nrow(hits) > 0) return(hits$t[1])
+  }
+  stop('None of these WRDS tables were found: ', paste(candidates, collapse = ', '))
+}
+pick <- function(df, candidates) {
+  hit <- intersect(candidates, names(df))
+  if (length(hit) == 0) NA_character_ else hit[1]
+}
+need <- function(col, what, df) {
+  if (is.na(col)) stop('Could not find the ', what, ' column. Available columns: ',
+                       paste(names(df), collapse = ', '))
+  col
+}
+
+y0 <- params$first_year - 1
+y1 <- params$last_year
+
+raw_funda <- dbGetQuery(wrds, sprintf("
+  select f.gvkey, f.datadate, f.fyear, f.at, f.sale, f.rect, f.ppegt, f.ib,
+         f.oancf, f.dltt, f.dlc, f.ceq, f.csho, f.prcc_f, c.cik, c.sic
+  from comp.funda as f
+  inner join comp.company as c on f.gvkey = c.gvkey
+  where f.indfmt = 'INDL' and f.datafmt = 'STD' and f.popsrc = 'D'
+    and f.consol = 'C' and f.fyear between %d and %d", y0, y1))
+
+ccm_tbl <- first_table(wrds, c('crsp.ccmxpf_lnkhist', 'crsp_a_ccm.ccmxpf_lnkhist'))
+raw_ccm <- dbGetQuery(wrds, paste0("
+  select gvkey, lpermno as permno, linkdt, linkenddt from ", ccm_tbl, "
+  where linktype in ('LU', 'LC') and linkprim in ('P', 'C')"))
+
+d0 <- sprintf('%d-01-01', y0 - 1)
+d1 <- sprintf('%d-12-31', y1 + 2)
+if (table_exists(wrds, 'crsp.msf')) {
+  raw_msf <- dbGetQuery(wrds, sprintf("
+    select permno, date, ret, prc, shrout from crsp.msf
+    where date between '%s' and '%s'", d0, d1))
+} else {
+  raw_msf <- dbGetQuery(wrds, sprintf("
+    select permno, mthcaldt as date, mthret as ret, mthprc as prc, shrout
+    from crsp.msf_v2 where mthcaldt between '%s' and '%s'", d0, d1))
+}
+raw_msi <- tryCatch(
+  dbGetQuery(wrds, sprintf("select date, vwretd from crsp.msi
+                            where date between '%s' and '%s'", d0, d1)),
+  error = function(e) NULL)
+if (is.null(raw_msi)) {
+  raw_msi <- raw_msf %>%
+    mutate(ym = year(date) * 12 + month(date), me = abs(prc) * shrout) %>%
+    arrange(permno, ym) %>% group_by(permno) %>%
+    mutate(lag_me = if_else(lag(ym) == ym - 1, lag(me), NA_real_)) %>%
+    ungroup() %>% filter(!is.na(ret), !is.na(lag_me)) %>%
+    group_by(date = ceiling_date(as.Date(date), 'month') - 1) %>%
+    summarise(vwretd = weighted.mean(ret, lag_me), .groups = 'drop')
+}
+
+sox_tbl <- first_table(wrds,
+  c('audit.auditsox404', 'audit_audit_comp.feed11_sox_404_internal_controls',
+    'audit.feed11_sox_404_internal_controls'),
+  'audit%', c('%sox%404%', '%404%'))
+sox_raw <- dbGetQuery(wrds, paste('select * from', sox_tbl))
+c_cik  <- need(pick(sox_raw, c('company_fkey', 'cik')), 'CIK', sox_raw)
+c_fye  <- pick(sox_raw, c('fye_ic_op', 'fiscal_year_end_ic_op',
+                          'fiscal_year_ended_ic_op', 'fye_op', 'fiscal_year_end'))
+c_fy   <- pick(sox_raw, c('fy_ic_op', 'fiscal_year_ic_op', 'fiscal_year'))
+c_eff  <- need(pick(sox_raw, c('ic_is_effective', 'is_effective',
+                               'ic_op_is_effective', 'effective')),
+               'effectiveness', sox_raw)
+c_weak <- pick(sox_raw, c('count_weak', 'weakness_count', 'count_weakness'))
+if (is.na(c_fye) && is.na(c_fy)) need(NA, 'fiscal-year', sox_raw)
+raw_sox404 <- tibble(
+  cik = to_cik(sox_raw[[c_cik]]),
+  fye = if (!is.na(c_fye)) as_date_any(sox_raw[[c_fye]]) else as.Date(NA),
+  fy  = if (!is.na(c_fy)) as.integer(sox_raw[[c_fy]]) else NA_integer_,
+  not_effective = toupper(trimws(as.character(sox_raw[[c_eff]]))) %in%
+    c('N', 'NO', '0', 'FALSE', 'F'),
+  count_weak = if (!is.na(c_weak)) as.numeric(sox_raw[[c_weak]]) else NA_real_)
+rm(sox_raw)
+
+res_tbl <- first_table(wrds,
+  c('audit.auditnonreli', 'audit_audit_comp.feed39_financial_statement_restatements',
+    'audit.feed39_financial_statement_restatements'),
+  'audit%', c('%nonreli%', '%restatement%'))
+message('Restatement table used: ', res_tbl)
+res_raw <- dbGetQuery(wrds, paste('select * from', res_tbl))
+saveRDS(res_raw, file.path('data', 'raw_restate_full.rds'))   # for diagnostics
+r_cik   <- need(pick(res_raw, c('company_fkey', 'cik')), 'CIK', res_raw)
+r_begin <- need(pick(res_raw, c('res_begin_date', 'restated_period_begin',
+                                'res_period_begin', 'restatement_period_begin')),
+                'restated-period begin', res_raw)
+r_end   <- need(pick(res_raw, c('res_end_date', 'restated_period_ended',
+                                'res_period_end', 'restatement_period_end')),
+                'restated-period end', res_raw)
+r_file  <- need(pick(res_raw, c('file_date', 'disclosure_date', 'date_of_8k_402')),
+                'disclosure date', res_raw)
+r_acc   <- pick(res_raw, c('res_accounting'))
+r_fraud <- pick(res_raw, c('res_fraud'))
+raw_restate <- tibble(
+  cik       = to_cik(res_raw[[r_cik]]),
+  res_begin = as_date_any(res_raw[[r_begin]]),
+  res_end   = as_date_any(res_raw[[r_end]]),
+  file_date = as_date_any(res_raw[[r_file]]),
+  res_accounting = if (!is.na(r_acc)) suppressWarnings(as.integer(res_raw[[r_acc]])) else 1L,
+  res_fraud = if (!is.na(r_fraud)) suppressWarnings(as.integer(res_raw[[r_fraud]])) else NA_integer_)
+rm(res_raw)
+
+ibl_tbl <- first_table(wrds, c('wrdsapps_link_crsp_ibes.ibcrsphist',
+                               'wrdsapps.ibcrsphist'))
+raw_ibeslink <- dbGetQuery(wrds, paste('select ticker, permno, sdate, edate, score
+                                        from', ibl_tbl))
+ibes_sql <- "
+  select distinct on (s.ticker, s.fpedats)
+         s.ticker, s.statpers, s.fpedats, s.numest, s.medest, s.meanest,
+         s.stdev, s.actual, s.anndats_act %s
+  from ibes.statsum_epsus as s %s
+  where s.fpi = '1' and s.fiscalp = 'ANN' and s.measure = 'EPS'
+    and s.usfirm = 1 and s.statpers < s.anndats_act
+    and s.fpedats between '%s' and '%s'
+  order by s.ticker, s.fpedats, s.statpers desc"
+raw_ibes <- tryCatch(
+  dbGetQuery(wrds, sprintf(ibes_sql, ', p.price',
+    'left join ibes.actpsum_epsus as p
+       on s.ticker = p.ticker and s.statpers = p.statpers',
+    sprintf('%d-01-01', y0), sprintf('%d-12-31', y1))),
+  error = function(e) dbGetQuery(wrds, sprintf(ibes_sql, ', null::numeric as price',
+    '', sprintf('%d-01-01', y0), sprintf('%d-12-31', y1))))
+
+dbDisconnect(wrds)
+
+for (nm in raw_names) saveRDS(get(nm), file.path('data', paste0(nm, '.rds')))
+```
+
+```{r wrds-pull-extra, eval = need_extra}
+
+library(DBI)
+library(RPostgres)
+wrds <- dbConnect(Postgres(),
+                  host = 'wrds-pgdata.wharton.upenn.edu', port = 9737,
+                  dbname = 'wrds', sslmode = 'require',
+                  user = wrds_user, password = wrds_pass)
+raw_msenames <- tryCatch(dbGetQuery(wrds, "
+  select permno, namedt, nameendt, shrcd, exchcd from crsp.msenames"),
+  error = function(e) NULL)
+raw_delist <- tryCatch(dbGetQuery(wrds, "
+  select permno, dlstdt, dlstcd, dlret from crsp.msedelist"),
+  error = function(e) NULL)
+dbDisconnect(wrds)
+if (!is.null(raw_msenames)) saveRDS(raw_msenames, file.path('data', 'raw_msenames.rds'))
+if (!is.null(raw_delist))   saveRDS(raw_delist,   file.path('data', 'raw_delist.rds'))
+```
+
+```{r load-raw}
+
+for (nm in raw_names) assign(nm, readRDS(file.path('data', paste0(nm, '.rds'))))
+has_names  <- file.exists(file.path('data', 'raw_msenames.rds'))
+has_delist <- file.exists(file.path('data', 'raw_delist.rds'))
+if (has_names)  raw_msenames <- readRDS(file.path('data', 'raw_msenames.rds'))
+if (has_delist) raw_delist   <- readRDS(file.path('data', 'raw_delist.rds'))
+```
+
+```{r build-compustat}
+
+fy0 <- params$first_year
+fy1 <- params$last_year
+
+comp <- raw_funda %>%
+  mutate(gvkey = as.character(gvkey), datadate = as_date_any(datadate),
+         cik = to_cik(cik),
+         sic = suppressWarnings(as.integer(sic)), sic2 = sic %/% 100) %>%
+  filter(!is.na(at), at > 0, !is.na(sic),
+         !between(sic, 6000, 6999),          # financial firms
+         !between(sic, 4900, 4999)) %>%      # regulated utilities
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(consec   = lag(fyear) == fyear - 1,
+         lag_at   = if_else(consec, lag(at), NA_real_),
+         lag_sale = if_else(consec, lag(sale), NA_real_),
+         lag_rect = if_else(consec, lag(rect), NA_real_)) %>%
+  ungroup() %>%
+  mutate(ta     = (ib - oancf) / lag_at,
+         x1     = 1 / lag_at,
+         x2     = ((sale - lag_sale) - (rect - lag_rect)) / lag_at,
+         x3     = ppegt / lag_at,
+         roa    = ib / lag_at,
+         mve    = prcc_f * csho,
+         size   = log(at),
+         log_mve = if_else(mve > 0, log(mve), NA_real_),
+         lev    = (coalesce(dltt, 0) + coalesce(dlc, 0)) / at,
+         growth = if_else(lag_sale > 0, sale / lag_sale - 1, NA_real_),
+         mtb    = if_else(ceq > 0, mve / ceq, NA_real_),
+         bm     = if_else(mve > 0 & ceq > 0, ceq / mve, NA_real_),
+         loss   = as.integer(ib < 0),
+         ym     = year(datadate) * 12 + month(datadate))
+
+n_comp      <- comp %>% filter(between(fyear, fy0, fy1)) %>% nrow()
+n_comp_f    <- comp %>% filter(between(fyear, fy0, fy1)) %>% distinct(gvkey) %>% nrow()
+n_size      <- comp %>% filter(between(fyear, fy0, fy1), at >= params$min_assets) %>% nrow()
+n_size_f    <- comp %>% filter(between(fyear, fy0, fy1), at >= params$min_assets) %>%
+  distinct(gvkey) %>% nrow()
+```
+
+```{r build-accruals}
+
+accr <- comp %>%
+  filter(between(fyear, fy0, fy1),
+         if_all(c(ta, x1, x2, x3, roa), is.finite)) %>%
+  group_by(fyear) %>%
+  mutate(across(c(ta, x2, x3, roa), winsorize)) %>%
+  group_by(sic2, fyear) %>%
+  filter(n() >= 15) %>%
+  mutate(da = resid(lm(ta ~ x1 + x2 + x3 + roa))) %>%
+  ungroup() %>%
+  select(gvkey, fyear, da)
+```
+
+```{r build-audit}
+
+sox <- raw_sox404 %>%
+  mutate(cik = to_cik(cik), fye = as_date_any(fye)) %>%
+  filter(!is.na(cik))
+if (all(is.na(sox$fye))) {
+  sox_agg <- sox %>%
+    group_by(cik, fyear = fy) %>%
+    summarise(mw = as.integer(any(not_effective)),
+              count_weak = suppressWarnings(max(count_weak, na.rm = TRUE)),
+              .groups = 'drop')
+  sox_key <- c('cik', 'fyear')
+} else {
+  sox_agg <- sox %>%
+    filter(!is.na(fye)) %>%
+    mutate(ym = year(fye) * 12 + month(fye)) %>%
+    group_by(cik, ym) %>%
+    summarise(mw = as.integer(any(not_effective)),
+              count_weak = suppressWarnings(max(count_weak, na.rm = TRUE)),
+              .groups = 'drop')
+  sox_key <- c('cik', 'ym')
+}
+sox_agg <- sox_agg %>% mutate(count_weak = if_else(is.finite(count_weak),
+                                                   count_weak, NA_real_))
+
+res_all <- raw_restate %>%
+  mutate(cik = to_cik(cik),
+         across(c(res_begin, res_end, file_date), as_date_any))
+res <- res_all %>%
+  filter(!is.na(cik), !is.na(res_begin), !is.na(res_end), res_end >= res_begin,
+         coalesce(res_accounting, 1L) == 1L)
+
+keys <- comp %>%
+  filter(between(fyear, fy0, fy1), !is.na(cik), at >= params$min_assets) %>%
+  transmute(gvkey, fyear, cik, datadate, fy_start = (datadate %m-% months(12)) + 1)
+
+restate_flags <- keys %>%
+  inner_join(res, by = join_by(cik, fy_start <= res_end, datadate >= res_begin)) %>%
+  group_by(gvkey, fyear) %>%
+  summarise(restate = 1L,
+            restate_fraud = as.integer(any(coalesce(res_fraud, 0L) == 1L)),
+            .groups = 'drop')
+
+restate_ann_flags <- keys %>%
+  inner_join(res %>% filter(!is.na(file_date)),
+             by = join_by(cik, fy_start <= file_date, datadate >= file_date)) %>%
+  distinct(gvkey, fyear) %>%
+  mutate(restate_ann = 1L)
+
+dq_res_rows    <- nrow(res_all)
+dq_res_cik     <- mean(!is.na(res_all$cik))
+dq_res_dates   <- mean(!is.na(res_all$res_begin) & !is.na(res_all$res_end))
+dq_res_years   <- if (nrow(res) > 0) range(year(res$res_end)) else c(NA, NA)
+dq_res_in_comp <- mean(unique(res$cik) %in% unique(keys$cik))
+```
+
+```{r build-crsp}
+
+ccm <- raw_ccm %>%
+  mutate(gvkey = as.character(gvkey), permno = as.integer(permno),
+         linkdt = as_date_any(linkdt),
+         linkenddt = coalesce(as_date_any(linkenddt), as.Date('2099-12-31')))
+
+link <- keys %>%
+  inner_join(ccm, by = join_by(gvkey, datadate >= linkdt, datadate <= linkenddt)) %>%
+  arrange(gvkey, fyear, linkdt) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  transmute(gvkey, fyear, permno, ym_fye = year(datadate) * 12 + month(datadate)) %>%
+  check_unique('CCM link')
+
+msf <- raw_msf %>%
+  mutate(permno = as.integer(permno), date = as_date_any(date),
+         ym = year(date) * 12 + month(date))
+
+if (has_names) {
+  common <- raw_msenames %>%
+    mutate(permno = as.integer(permno), namedt = as_date_any(namedt),
+           nameendt = coalesce(as_date_any(nameendt), as.Date('2099-12-31'))) %>%
+    filter(shrcd %in% c(10, 11))
+  msf <- msf %>%
+    semi_join(common, by = join_by(permno, date >= namedt, date <= nameendt))
+}
+if (has_delist) {
+  dl <- raw_delist %>%
+    mutate(permno = as.integer(permno), dlstdt = as_date_any(dlstdt),
+           ym = year(dlstdt) * 12 + month(dlstdt),
+           dlret = if_else(is.na(dlret) & between(dlstcd, 500, 599), -0.30, dlret)) %>%
+    filter(!is.na(dlret)) %>%
+    distinct(permno, ym, .keep_all = TRUE) %>%
+    select(permno, ym, dlret)
+  msf <- msf %>%
+    left_join(dl, by = c('permno', 'ym')) %>%
+    mutate(ret = case_when(!is.na(ret) & !is.na(dlret) ~ (1 + ret) * (1 + dlret) - 1,
+                           is.na(ret) & !is.na(dlret) ~ dlret,
+                           TRUE ~ ret))
+}
+msf <- msf %>% filter(!is.na(ret)) %>% select(permno, ym, ret, prc)
+
+msi <- raw_msi %>%
+  mutate(date = as_date_any(date), ym = year(date) * 12 + month(date)) %>%
+  select(ym, vwretd)
+
+pre <- link %>%
+  mutate(lo = ym_fye - 11) %>%
+  inner_join(msf, by = join_by(permno, lo <= ym, ym_fye >= ym)) %>%
+  group_by(gvkey, fyear) %>%
+  summarise(retvol = sd(ret), mom = prod(1 + ret) - 1, n_pre = n(),
+            prc_fye = abs(last(prc, order_by = ym)), .groups = 'drop') %>%
+  filter(n_pre >= 10)
+
+post_monthly <- link %>%
+  mutate(lo = ym_fye + 4, hi = ym_fye + 15) %>%
+  inner_join(msf, by = join_by(permno, lo <= ym, hi >= ym)) %>%
+  inner_join(msi, by = 'ym') %>%
+  mutate(k = ym - ym_fye - 3)            # k = 1, ..., 12
+
+post <- post_monthly %>%
+  group_by(gvkey, fyear) %>%
+  summarise(bhar = prod(1 + ret) - prod(1 + vwretd), n_post = n(),
+            .groups = 'drop')
+```
+
+```{r build-ibes}
+
+ibl <- raw_ibeslink %>%
+  mutate(permno = as.integer(permno), sdate = as_date_any(sdate),
+         edate = coalesce(as_date_any(edate), as.Date('2099-12-31'))) %>%
+  filter(score <= 2)
+
+ibes <- raw_ibes %>%
+  mutate(fpedats = as_date_any(fpedats),
+         ym = year(fpedats) * 12 + month(fpedats)) %>%
+  filter(!is.na(actual), !is.na(medest)) %>%
+  distinct(ticker, ym, .keep_all = TRUE)
+
+an_vars <- keys %>%
+  inner_join(link %>% select(gvkey, fyear, permno), by = c('gvkey', 'fyear')) %>%
+  inner_join(ibl, by = join_by(permno, datadate >= sdate, datadate <= edate)) %>%
+  arrange(gvkey, fyear, score) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  mutate(ym = year(datadate) * 12 + month(datadate)) %>%
+  inner_join(ibes, by = c('ticker', 'ym')) %>%
+  left_join(pre %>% select(gvkey, fyear, prc_fye), by = c('gvkey', 'fyear')) %>%
+  mutate(px = coalesce(price, prc_fye)) %>%
+  filter(px >= 1) %>%
+  transmute(gvkey, fyear, numest,
+            ferr = abs(actual - medest) / px,
+            disp = if_else(numest >= 2, stdev / px, NA_real_)) %>%
+  check_unique('I/B/E/S merge')
+```
+
+```{r assemble}
+
+panel <- comp %>%
+  filter(between(fyear, fy0, fy1), !is.na(cik), at >= params$min_assets) %>%
+  inner_join(sox_agg, by = sox_key) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE) %>%
+  left_join(accr, by = c('gvkey', 'fyear')) %>%
+  left_join(restate_flags, by = c('gvkey', 'fyear')) %>%
+  left_join(restate_ann_flags, by = c('gvkey', 'fyear')) %>%
+  left_join(link %>% select(gvkey, fyear, permno), by = c('gvkey', 'fyear')) %>%
+  left_join(pre, by = c('gvkey', 'fyear')) %>%
+  left_join(post, by = c('gvkey', 'fyear')) %>%
+  left_join(an_vars, by = c('gvkey', 'fyear')) %>%
+  check_unique('Final panel') %>%
+  mutate(across(c(restate, restate_fraud, restate_ann), ~ coalesce(.x, 0L)),
+         across(c(da, roa, lev, growth, mtb, bm, retvol, mom, bhar, ferr, disp),
+                winsorize),
+         abs_da = abs(da),
+         log_numest = log(1 + numest),
+         restate_nonfraud = as.integer(restate == 1 & restate_fraud == 0)) %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(consec_p = lag(fyear) == fyear - 1,
+         across(c(mw, size, roa, loss, lev, growth, abs_da),
+                ~ if_else(consec_p, lag(.x), NA), .names = '{.col}_lag')) %>%
+  ungroup()
+
+saveRDS(panel, file.path('data', 'analysis_panel.rds'))
+
+em_vars  <- c('abs_da', 'da', 'mw', 'restate', 'size', 'roa', 'loss', 'lev',
+              'growth', 'mtb')
+em_df  <- panel %>% filter(if_all(all_of(em_vars), ~ !is.na(.x) & is.finite(.x)))
+an_df  <- em_df %>% filter(!is.na(ferr), !is.na(numest), !is.na(retvol))
+ret_df <- panel %>% filter(!is.na(bhar), !is.na(log_mve), !is.na(bm), !is.na(mom))
+
+attrition <- tibble(
+  Step = c(sprintf('Compustat firm-years, FY%d--%d, excl. financials and utilities, total assets > 0', fy0, fy1),
+           sprintf('Total assets of at least USD %d million', params$min_assets),
+           'With an Audit Analytics SOX 404 internal control report',
+           'Earnings management sample (discretionary accruals and controls available)',
+           'Analyst sample (I/B/E/S consensus and CRSP volatility available)',
+           'Returns sample (CRSP buy-and-hold return and return controls available)'),
+  `Firm-years` = c(n_comp, n_size, nrow(panel), nrow(em_df), nrow(an_df), nrow(ret_df)),
+  Firms = c(n_comp_f, n_size_f, n_distinct(panel$gvkey), n_distinct(em_df$gvkey),
+            n_distinct(an_df$gvkey), n_distinct(ret_df$gvkey)))
+
+sox_rng <- sox_agg %>% filter(cik %in% keys$cik)
+sox_rng <- if (sox_key[2] == 'ym') {
+  sox_rng %>% filter(between((ym - 1) %/% 12, fy0, fy1 + 1))
+} else {
+  sox_rng %>% filter(between(fyear, fy0, fy1))
+}
+dq_sox_match <- mean(paste(sox_rng[[sox_key[1]]], sox_rng[[sox_key[2]]]) %in%
+                       paste(panel[[sox_key[1]]], panel[[sox_key[2]]]))
+dq_crsp      <- mean(!is.na(panel$permno))
+dq_ibes      <- mean(!is.na(panel$numest[!is.na(panel$permno)]))
+res_rate     <- mean(panel$restate)
+res_low      <- res_rate < 0.02    # prior studies: roughly 5-10% of firm-years
+res_n        <- sum(panel$restate)          # restated firm-years in the panel
+res_n_em     <- sum(em_df$restate)          # restated firm-years in the regressions
+if (res_low) message('WARNING: only ', pct(res_rate), ' of firm-years (', res_n, ') are flagged ',
+                     'as restated. Inspect data/raw_restate_full.rds and the restatement ',
+                     'table that was queried before submitting.')
+verdict_res <- function(k, h, predicted = 1) {
+  if (res_low) {
+    paste0('is based on only ', res_n_em, ' restated firm-year', if (res_n_em != 1) 's',
+           ' in the regressions and is therefore too thin to support or reject ', h)
+  } else verdict(k, h, predicted)
+}
+```
+
+```{r models}
+
+fit <- function(f, data) {
+  m <- lm(as.formula(f), data = data)
+  m$call$formula <- as.formula(f)
+  m
+}
+vc_firm <- function(m) vcovCL(m, cluster = ~ gvkey)
+fe <- ' + factor(fyear) + factor(sic2)'
+ctrl_em <- 'size + roa + loss + lev + growth + mtb'
+
+m_em1 <- fit(paste('abs_da ~ mw +', ctrl_em, fe), data = em_df)
+m_em2 <- fit(paste('abs_da ~ restate +', ctrl_em, fe), data = em_df)
+m_em3 <- fit(paste('abs_da ~ mw + restate +', ctrl_em, fe), data = em_df)
+m_em4 <- fit(paste('da ~ mw + restate +', ctrl_em, fe), data = em_df)
+em_models <- list(m_em1, m_em2, m_em3, m_em4)
+em_vc <- lapply(em_models, vc_firm)
+
+ctrl_an <- 'size + roa + loss + lev + mtb + retvol'
+m_an1 <- fit(paste('ferr ~ mw + restate + log_numest +', ctrl_an, fe), data = an_df)
+m_an2 <- fit(paste('disp ~ mw + restate + log_numest +', ctrl_an, fe),
+             data = an_df %>% filter(!is.na(disp)))
+m_an3 <- fit(paste('log_numest ~ mw + restate +', ctrl_an, fe), data = an_df)
+an_models <- list(m_an1, m_an2, m_an3)
+an_vc <- lapply(an_models, vc_firm)
+
+ctrl_rt <- 'log_mve + bm + mom'
+m_rt1 <- fit(paste('bhar ~ mw +', ctrl_rt, fe), data = ret_df)
+m_rt2 <- fit(paste('bhar ~ mw + restate_ann +', ctrl_rt, fe), data = ret_df)
+m_rt3 <- fit(paste('bhar ~ mw + restate_ann +', ctrl_rt, fe),
+             data = ret_df %>% filter(prc_fye >= 5))
+m_rt4 <- fit(paste('bhar ~ mw + restate_ann +', ctrl_rt, fe),
+             data = ret_df %>% filter(n_post == 12))
+rt_models <- list(m_rt1, m_rt2, m_rt3, m_rt4)
+rt_vc <- lapply(rt_models, vc_firm)
+
+fraud_ok <- sum(em_df$restate_fraud) >= 10 && sum(em_df$restate_nonfraud) >= 10
+m_rb1 <- if (fraud_ok) {
+  fit(paste('abs_da ~ mw + restate_fraud + restate_nonfraud +', ctrl_em, fe), data = em_df)
+} else {
+  fit(paste('abs_da ~ mw + restate + count_weak_hi +', ctrl_em, fe),
+      data = em_df %>% mutate(count_weak_hi = as.integer(coalesce(count_weak, 0) >= 2)))
+}
+m_rb2 <- fit(paste('abs_da ~ mw + restate +', ctrl_em, fe),
+             data = em_df %>% filter(fyear >= 2010))
+m_rb3 <- m_em3
+rb_models <- list(m_rb1, m_rb2, m_rb3)
+rb_vc <- list(vc_firm(m_rb1), vc_firm(m_rb2),
+              vcovCL(m_rb3, cluster = ~ gvkey + fyear))
+
+k_mw_em   <- ct(m_em3, em_vc[[3]], 'mw')
+k_res_em  <- ct(m_em3, em_vc[[3]], 'restate')
+k_mw_sgn  <- ct(m_em4, em_vc[[4]], 'mw')
+k_res_sgn <- ct(m_em4, em_vc[[4]], 'restate')
+k_mw_fe   <- ct(m_an1, an_vc[[1]], 'mw')
+k_res_fe  <- ct(m_an1, an_vc[[1]], 'restate')
+k_mw_di   <- ct(m_an2, an_vc[[2]], 'mw')
+k_res_di  <- ct(m_an2, an_vc[[2]], 'restate')
+k_mw_ne   <- ct(m_an3, an_vc[[3]], 'mw')
+k_mw_rt   <- ct(m_rt2, rt_vc[[2]], 'mw')
+k_ra_rt   <- ct(m_rt2, rt_vc[[2]], 'restate_ann')
+k_mw_rt5  <- ct(m_rt3, rt_vc[[3]], 'mw')
+k_mw_rt12 <- ct(m_rt4, rt_vc[[4]], 'mw')
+k_fraud   <- ct(m_rb1, rb_vc[[1]], 'restate_fraud')
+k_nonfr   <- ct(m_rb1, rb_vc[[1]], 'restate_nonfraud')
+k_multi   <- ct(m_rb1, rb_vc[[1]], 'count_weak_hi')
+k_mw_2w   <- ct(m_rb3, rb_vc[[3]], 'mw')
+k_mw_post <- ct(m_rb2, rb_vc[[2]], 'mw')
+
+mean_absda <- mean(em_df$abs_da)
+mean_ferr  <- mean(an_df$ferr)
+mean_disp  <- mean(an_df$disp, na.rm = TRUE)
+```
+
+```{r predict}
+
+pred_vars <- c('mw_lag', 'restate_ann', 'size_lag', 'roa_lag', 'loss_lag',
+               'lev_lag', 'growth_lag', 'abs_da_lag')
+pred_df <- panel %>%
+  filter(if_all(all_of(c('mw', pred_vars)), ~ !is.na(.x) & is.finite(.x)))
+train <- pred_df %>% filter(fyear <= params$split_year)
+test  <- pred_df %>% filter(fyear >  params$split_year)
+if (sum(train$restate_ann) < 10) pred_vars <- setdiff(pred_vars, 'restate_ann')
+
+f_logit <- reformulate(pred_vars, response = 'mw')
+reglogit <- glm(f_logit, data = train, family = binomial())
+regnaive <- glm(mw ~ mw_lag, data = train, family = binomial())
+logit_vc <- vcovCL(reglogit, cluster = ~ gvkey)
+
+f_lasso <- reformulate(c(pred_vars, 'factor(sic2)'))
+x_all <- model.matrix(f_lasso, data = pred_df)[, -1]
+is_tr <- pred_df$fyear <= params$split_year
+set.seed(2026)
+fold_id <- as.integer(factor(pred_df$gvkey[is_tr])) %% 5 + 1
+cv_lasso <- glmnet::cv.glmnet(x_all[is_tr, ], train$mw, alpha = 1,
+                              family = 'binomial', foldid = fold_id,
+                              type.measure = 'auc')
+n_lasso_vars <- sum(coef(cv_lasso, s = 'lambda.1se')[-1] != 0)
+
+train <- train %>% mutate(p_logit = predict(reglogit, type = 'response'))
+test  <- test %>%
+  mutate(p_logit = predict(reglogit, newdata = test, type = 'response'),
+         p_naive = predict(regnaive, newdata = test, type = 'response'),
+         p_lasso = as.numeric(predict(cv_lasso, newx = x_all[!is_tr, ],
+                                      s = 'lambda.1se', type = 'response')))
+roc_train <- roc(train$mw, train$p_logit, quiet = TRUE)
+roc_test  <- roc(test$mw,  test$p_logit,  quiet = TRUE)
+roc_naive <- roc(test$mw,  test$p_naive,  quiet = TRUE)
+roc_lasso <- roc(test$mw,  test$p_lasso,  quiet = TRUE)
+auc_test  <- as.numeric(auc(roc_test))
+p_delong  <- roc.test(roc_test, roc_naive)$p.value
+
+cutoff <- mean(train$mw)
+perf <- function(p, label) {
+  cm <- caret::confusionMatrix(factor(as.integer(p >= cutoff), levels = c(1, 0)),
+                               factor(test$mw, levels = c(1, 0)))
+  tibble(Model = label, AUC = as.numeric(auc(roc(test$mw, p, quiet = TRUE))),
+         Sensitivity = cm$byClass[['Sensitivity']],
+         Specificity = cm$byClass[['Specificity']],
+         Precision = cm$byClass[['Precision']],
+         Accuracy = cm$overall[['Accuracy']])
+}
+perf_tab <- bind_rows(perf(test$p_naive, 'Naive: prior-year MW only'),
+                      perf(test$p_logit, 'Logit: all predictors'),
+                      perf(test$p_lasso, 'LASSO logit: predictors + industry'))
+sens <- perf_tab$Sensitivity[2]
+spec <- perf_tab$Specificity[2]
+nir  <- 1 - mean(test$mw)
+```
+
+```{r descriptives}
+
+mw_rate   <- mean(panel$mw)
+mw_by_year <- panel %>%
+  group_by(fyear) %>%
+  summarise(`Material weakness` = mean(mw), `Restated fiscal year` = mean(restate),
+            n = n(), .groups = 'drop')
+peak_mw  <- mw_by_year %>% slice_max(`Material weakness`, n = 1, with_ties = FALSE)
+low_mw   <- mw_by_year %>% slice_min(`Material weakness`, n = 1, with_ties = FALSE)
+overlap  <- mean(panel$restate[panel$mw == 1])                 # P(restate | MW)
+overlap2 <- if (any(panel$restate == 1)) mean(panel$mw[panel$restate == 1]) else NA
+
+ttest_row <- function(df, var, grp) {
+  x <- df[[var]][df[[grp]] == 1]; y <- df[[var]][df[[grp]] == 0]
+  x <- x[!is.na(x)]; y <- y[!is.na(y)]
+  p <- if (length(x) >= 2 && length(y) >= 2) t.test(x, y)$p.value else NA_real_
+  tibble(var = var, mean1 = mean(x), mean0 = mean(y), diff = mean(x) - mean(y),
+         p = p, n1 = length(x), n0 = length(y))
+}
+uni_vars <- c('abs_da', 'da', 'ferr', 'disp', 'numest', 'bhar')
+uni_mw  <- map_dfr(uni_vars, ~ ttest_row(panel, .x, 'mw'))
+uni_res <- map_dfr(uni_vars, ~ ttest_row(panel, .x, 'restate'))
+u <- function(tab, v, col) tab[[col]][tab$var == v]
+
+eff_row <- function(k, outcome_mean, label) {
+  tibble(label = label, b = k['b'], se = k['se'], p = k['p'],
+         rel = k['b'] / outcome_mean,
+         lo = (k['b'] - 1.96 * k['se']) / outcome_mean,
+         hi = (k['b'] + 1.96 * k['se']) / outcome_mean)
+}
+poster_results <- list(
+  fy0 = fy0, fy1 = fy1, split_year = params$split_year,
+  n_panel = nrow(panel), n_firms = n_distinct(panel$gvkey),
+  mw_rate = mw_rate, res_rate = res_rate, min_assets = params$min_assets,
+  rates = mw_by_year,
+  effects = bind_rows(
+    eff_row(k_mw_em,  mean_absda, '|DA|: material weakness'),
+    eff_row(k_res_em, mean_absda, '|DA|: restated year'),
+    eff_row(k_mw_fe,  mean_ferr,  'Forecast error: MW'),
+    eff_row(k_res_fe, mean_ferr,  'Forecast error: restated'),
+    eff_row(k_mw_di,  mean_disp,  'Dispersion: MW'),
+    eff_row(k_res_di, mean_disp,  'Dispersion: restated')),
+  k_mw_rt = k_mw_rt, k_mw_rt5 = k_mw_rt5, k_mw_ne = k_mw_ne,
+  perf = perf_tab, auc_train = as.numeric(auc(roc_train)),
+  or_mw_lag = exp(coef(reglogit)[['mw_lag']]),
+  train_years = range(train$fyear), test_years = range(test$fyear),
+  has_delist = has_delist)
+saveRDS(poster_results, file.path('data', 'poster_results.rds'))
+```
+
+\begin{center}\rule{1\linewidth}{0.4pt}\end{center}
+
+**Abstract.** The report studies whether two audit-related outcomes---conclusions that internal control over financial reporting (ICFR) is not effective because of a material weakness (MW) under Section 404 of the Sarbanes-Oxley Act, and financial statement restatements---reveal lower-quality financial reporting and greater difficulty for sell-side analysts. Merging Audit Analytics with Compustat, CRSP and I/B/E/S, we build a panel of `r num(nrow(panel))` U.S. firm-years (`r num(n_distinct(panel$gvkey))` firms) for fiscal years `r fy0`--`r fy1`. In regressions with industry and year fixed effects and firm-clustered standard errors, absolute discretionary accruals are `r fmt(abs(k_mw_em['b']), 4)` `r ifelse(k_mw_em['b'] > 0, 'higher', 'lower')` for MW firm-years (p `r pv(k_mw_em['p'])`) and `r fmt(abs(k_res_em['b']), 4)` `r ifelse(k_res_em['b'] > 0, 'higher', 'lower')` for fiscal years that were later restated (p `r pv(k_res_em['p'])`). Analyst forecast errors are `r sig_dir(k_mw_fe, 'larger', 'smaller')` for MW firms (p `r pv(k_mw_fe['p'])`) and `r sig_dir(k_res_fe, 'larger', 'smaller')` for restated years (p `r pv(k_res_fe['p'])`).`r if (res_low) paste0(' Because only ', res_n_em, ' restated firm-years enter the regressions, the restatement results are inconclusive.') else ''` Over the twelve months after the SOX 404 report, MW firms earn market-adjusted returns that are `r fmt(abs(100 * k_mw_rt['b']), 2)` percentage points `r ifelse(k_mw_rt['b'] < 0, 'lower', 'higher')` (p `r pv(k_mw_rt['p'])`). Finally, a logit model that uses only information available before the report, trained on fiscal years up to `r params$split_year`, identifies later ineffective-ICFR conclusions with an out-of-sample AUC of `r fmt(auc_test, 3)`.
+
+\begin{center}\rule{1\linewidth}{0.4pt}\end{center}
+
+\newpage
+\tableofcontents
+\newpage
+
+# Introduction
+
+Reliable financial statements depend on the internal controls of the entities that produce them. The Sarbanes-Oxley Act of 2002 (SOX) made this link explicit: Section 404 requires management to assess, and for larger filers the auditor to attest to, the effectiveness of internal control over financial reporting (ICFR). A Material Weakness (MW) is a deficiency severe enough that there is a reasonable possibility that a material misstatement will not be prevented or detected on a timely basis. A restatement is evidence that such misstatements actually occurred. Both events are therefore natural and publicly observable signals about the quality of a firm's accounting system.
+
+This report asks three related questions:
+
+1. **Earnings management:** Do firms with material weaknesses or firms whose financial statements are later restated, exhibit more earnings management, measured by discretionary accruals?
+2. **Analyst forecasting difficulty:** Do sell-side analysts find the earnings of these firms harder to forecast, as shown by larger forecast errors, greater disagreement, and lower analyst following?
+3. **Market pricing and prediction:** Are subsequent stock returns of material weakness firms different from those of other firms? Does the market fully price the disclosure? Can a simple model built from public information anticipate which firms will report a material weakness?
+
+These questions matter to several groups. Firstly, investors and analysts rely on reported earnings as an input to valuation. If weak controls make earnings noisier or easier to manage, information users face more uncertainty. Secondly, auditors and regulators want to know whether SOX 404 reporting identifies firms whose numbers require extra skepticism and further investigations. 
+
+The main findings of the report are previewed in the abstract and developed in Section 5. The material weakness evidence on discretionary accruals `r verdict(k_mw_em, 'H1')`, while the restatement evidence `r verdict_res(k_res_em, 'H1')`. The forecast-error evidence for material weaknesses `r verdict(k_mw_fe, 'H2')`. Section 6 interprets these results against prior research and discusses their limitations.
+
+The rest of the report is organized as follows. Section 2 reviews the institutional setting and prior literature and develops hypotheses. Section 3 describes the data, the linking of the databases, and the data-quality checks. Section 4 explains the research design. Section 5 presents results, Section 6 discusses them, and Section 7 explains how we used R. Section 8 concludes. The complete R code is reproduced in the Appendix.
+
+# Background, Literature, and Hypotheses
+
+## Internal control reporting and restatements
+
+The Sarbanes-Oxley Act imposes two distinct internal control requirements. Section 302 of SOX requires quarterly certification by the CEO and CFO about disclosure controls, while Section 404 demands an annual management assessment of ICFR. Accelerated filers, which are firms with public float of at least \$75 million, have provided an auditor attestation under Section 404(b) since fiscal years ending on or after November 15, 2004 and Non-accelerated filers have provided management's assessment since fiscal years ending on or after December 15, 2007. The Dodd-Frank Act of 2010 permanently exempted non-accelerated filers from the auditor attestation requirement. Since the sample adopted begins in fiscal `r fy0`, all firms in the sample are subject to at least management's 404 assessment, the material weakness indicator is therefore observable for small as well as large firms. For larger firms, the material weakness conclusion is auditor-attested. For smaller firms, however, the conclusion of material weakness and reliability of indicators are management's own conclusions but not verified by an auditor, a point we return to in Section 6.
+
+Restatements are typically recorded by Audit Analytics when a company discloses that its previously issued financial statements can no longer be relied upon, which are also called non-reliance restatements. However, restatements vary widely in severity. @hennes2008importance show that it is critical to distinguish intentional irregularities from unintentional errors, because irregularities carry much larger consequences such as CEO and CFO turnover.
+
+## Prior evidence
+
+**Determinants of weaknesses:** @doyle2007determinants find that firms disclosing material weaknesses tend to be smaller, younger, financially weaker, more complex, growing rapidly, or undergoing restructuring. Similarly, @ashbaugh2007discovery reported that firms reporting deficiencies before mandatory audits often have complex operations, recent organizational shifts, higher accounting risk, and fewer resources to put toward internal controls. These results indicate which control variables are necessary. Without controlling for size, profitability, and growth, any difference in accruals could simply reflect the type of firm that has weak controls.
+
+**Accrual quality:** @doyle2007accruals show that material weaknesses are associated with lower accruals quality, particularly for company-level weaknesses. Firms with internal control deficiencies have noisier accruals and larger abnormal accruals, although their accrual quality tends to improve once the problems are remediated [@ashbaugh2008effect]. Following @dechow2010understanding, accrual-based measures capture both intentional earnings management and unintentional errors, and weak controls can easily increase both risks.
+
+**Restatements and markets:** @palmrose2004determinants document an average announcement-window abnormal return of roughly -9% around restatement announcements, with stronger reactions to fraud and to more pervasive restatements. Restatements lead to downward revisions of expected earnings and an increase in the estimated cost of capital [@hribar2004effect]. Meanwhile, firms with material accounting misstatements have unusually high accruals in the misstatement years [@dechow2011predicting], which motivates using restatements as an ex post indicator of manipulated periods.
+
+**Weaknesses, risk, and markets:** @ashbaugh2009risk finds that firms with internal control deficiencies have higher idiosyncratic and systematic risk and a higher cost of equity. In terms of disclosure timing, @hammersley2008market suggested that negative market reactions to Section 302 weakness disclosures depend on how severe the issue is and how it is described. @beneish2008internal similarly find negative abnormal returns and a higher cost of capital after Section 302 disclosures, but not after Section 404 disclosures. This suggests that much of the news is already priced in by the time the 404 report comes out.
+
+**Analysts and disclosure:** @lang1996corporate show that more informative disclosure is associated with greater analyst coverage, more accurate forecasts, and less forecast dispersion. Applied to internal control, @feng2009internal find that managers at firms with weak controls tend to issue less accurate earnings guidance, and @clinton2014implications document that ineffective internal control is associated with less accurate analyst forecasts.
+
+**Prediction:** Machine learning is increasingly used to spot firms at risk of misreporting. @bao2020detecting, for example, predict accounting fraud straight from raw financial statement data. We apply a similar train-and-test logic, on a smaller scale, to material weaknesses.
+
+## Hypotheses
+
+Based on this literature, we test the following hypotheses:
+
+- **H1:** Firm-years with a material weakness, and fiscal years that are subsequently restated, exhibit larger absolute discretionary accruals.
+- **H2:** Analysts' earnings forecasts for firms with a material weakness or a restatement have larger errors and greater dispersion.
+- **H3:** If markets fully incorporate the information in SOX 404 disclosures at the time of the 10-K filing, material weakness firms should not earn systematically different market-adjusted returns over the following 12 months. A significant difference would suggest mispricing or omitted risk.
+
+# Data
+
+## Data sources
+
+The databases are accessed through WRDS:
+
+- **Audit Analytics** [@data_auditanalytics]: the SOX 404 internal control file and the non-reliance restatement file.
+- **Compustat North America** [@data_compustat]: annual fundamentals (`comp.funda`) and company header information (`comp.company`, which supplies the CIK and SIC code).
+- **CRSP** [@data_crsp]: monthly stock returns (`crsp.msf`), the value-weighted market return (`crsp.msi`), the CRSP/Compustat Merged (CCM) link table`r if (has_names || has_delist) ', and the share-code and delisting files' else ''`.
+- **I/B/E/S** [@data_ibes]: summary consensus annual EPS forecasts (`ibes.statsum_epsus`), the corresponding per-share price, and the WRDS CRSP-I/B/E/S link table.
+
+## Linking the databases
+
+Since the databases do not share a common identifier, merging data is the main data-management challenge of this project. Table \ref{tab:keys} summarizes how the report connects them. Audit Analytics identifies firms by SEC CIK, Compustat by GVKEY, CRSP by PERMNO, and I/B/E/S by its own ticker. Following the merging principles covered in class [@grolemund2017r], each link is made with an explicit key and, where links change over time, an inequality join so that each firm-year is matched to the identifier valid at the fiscal year-end. After every merge, the code checks that observations remain unique at the firm-year level and halts document knitting if duplicates appear, which prevents a flawed key from quietly creating a many-to-many merge.
+
+```{r keys-table}
+tibble(
+  `From` = c('Audit Analytics', 'Compustat', 'CRSP', 'I/B/E/S'),
+  `To`   = c('Compustat', 'CRSP', 'I/B/E/S', 'Compustat firm-year'),
+  `Key`  = c('CIK (company\\_fkey = comp.company.cik)',
+             'GVKEY to PERMNO via CCM link table',
+             'PERMNO to I/B/E/S ticker via WRDS link table',
+             'Ticker and fiscal period end month'),
+  `Validity rule` = c('SOX 404: fiscal year-end month = DATADATE month; restatements: restated period overlaps the fiscal year',
+                      'Link types LU/LC, primary links, LINKDT $\\leq$ DATADATE $\\leq$ LINKENDDT',
+                      'SDATE $\\leq$ DATADATE $\\leq$ EDATE, link score $\\leq$ 2',
+                      'Last consensus before the actual earnings announcement')) %>%
+  kable(format = 'latex', booktabs = TRUE, escape = FALSE, linesep = '',
+        caption = '\\label{tab:keys}How the four databases are linked') %>%
+  kable_styling(latex_options = c('HOLD_position', 'scale_down'), font_size = 9) %>%
+  column_spec(3, width = '4.5cm') %>% column_spec(4, width = '5.5cm')
+```
+
+## Data-quality checks
+
+Merge mistakes are easy to introduce and hard to spot, so Table \ref{tab:dq} reports how well each link works. We track the share of SOX 404 reports that we can place in a Compustat firm-year, the share of panel firm-years with a CRSP PERMNO, and the share of CRSP-linked firm-years with an I/B/E/S consensus to show how much of each database survives the merge. For restatements, we report how many records have a usable CIK and restated period, along with the share of panel firm-years that fall in a restated period. Prior studies using Audit Analytics typically find that several percent of firm-years are later restated, so this last number is a useful test of whether the restatement merge has worked.
+
+```{r dq-table}
+tibble(
+  Check = c('Unique gvkey-fyear rows after every merge',
+            'SOX 404 reports of sample CIKs matched to a panel firm-year',
+            'Panel firm-years linked to a CRSP PERMNO',
+            'CRSP-linked firm-years with an I/B/E/S consensus',
+            'Restatement records in Audit Analytics',
+            'Restatement records with a usable CIK',
+            'Restatement records with a usable restated period',
+            'Restating CIKs found among Compustat CIKs',
+            'Panel firm-years falling in a later-restated period'),
+  Result = c('Yes (checked in code)', pct(dq_sox_match), pct(dq_crsp), pct(dq_ibes),
+             num(dq_res_rows), pct(dq_res_cik), pct(dq_res_dates),
+             pct(dq_res_in_comp), pct(res_rate, 2))) %>%
+  kable(format = 'latex', booktabs = TRUE, linesep = '', align = 'lr',
+        caption = '\\label{tab:dq}Data-quality checks on the merged panel') %>%
+  kable_styling(latex_options = c('HOLD_position'), font_size = 9)
+```
+
+`r if (res_low) paste0('The share of restated firm-years (', pct(res_rate, 2), ') is well below the rates reported in prior research. This suggests that part of the Audit Analytics restatement file could not be linked to our panel, so all results for RESTATE and RESTATE\\_ANN rest on few events and should be interpreted with particular caution.') else paste0('The share of restated firm-years (', pct(res_rate, 1), ') is in line with prior research, which indicates that the restatement file was linked successfully.')`
+
+## Sample construction
+
+Table \ref{tab:attrition} walks through each sample filter step by step. It starts from all standard-format industrial Compustat firm-years for fiscal years `r fy0`--`r fy1`, excluding financial firms in SIC 6000--6999 and regulated utilities in SIC 4900--4999 since their accruals are not directly comparable, and requires positive total assets. Secondly, total assets of at least USD `r params$min_assets` million are required because accrual and profitability ratios are scaled by assets, and for shell companies with almost no assets these ratios take extreme values that would skew the regression estimates. Finally, the report keeps only firm-years with an internal control report in Audit Analytics so that the material weakness indicator is observed rather than assumed to be zero. Each empirical test uses the largest available subsample with non-missing variables.
+
+```{r attrition-table}
+attrition %>%
+  mutate(across(c(`Firm-years`, Firms), num)) %>%
+  kable(format = 'latex', booktabs = TRUE, linesep = '', align = 'lrr',
+        caption = '\\label{tab:attrition}Sample construction') %>%
+  kable_styling(latex_options = c('HOLD_position'), font_size = 9) %>%
+  column_spec(1, width = '10.5cm')
+```
+
+## Variable definitions
+
+**Material weakness (MW)** equals one if any SOX 404 report for the fiscal year concludes that internal controls are ineffective. **RESTATE** equals 1 if the fiscal year overlaps a period later restated for accounting reasons, capturing the periods when misstatements actually occurred. Since investors only learn about these restatements later, for the returns and prediction analyses the report instead applies **RESTATE\_ANN**, which equals one if a restatement was announced during the fiscal year and was therefore known to investors by the start of the return window.
+
+**Discretionary accruals (DA)** are estimated as residuals from the performance-adjusted modified Jones model [@jones1991earnings; @dechow1995detecting; @kothari2005performance], and is estimated separately for each two-digit SIC industry and fiscal year with at least 15 observations:
+
+$$
+\frac{TA_{it}}{A_{i,t-1}} = \alpha_0 + \alpha_1 \frac{1}{A_{i,t-1}} + \alpha_2 \frac{\Delta REV_{it} - \Delta REC_{it}}{A_{i,t-1}} + \alpha_3 \frac{PPE_{it}}{A_{i,t-1}} + \alpha_4 ROA_{it} + \varepsilon_{it},
+$$
+
+Here, total accruals $TA$ equals income before extraordinary items minus operating cash flow, $A$ is total assets, $REV$ is sales, $REC$ is receivables, and $PPE$ is gross property, plant and equipment. Including ROA follows @kothari2005performance, who show that accrual models are mis-specified for firms with extreme performance. The main earnings management proxy is the absolute value $|DA|$, which captures both income-increasing and income-decreasing management, while signed $DA$ is also included in the report.
+
+**Analyst variables** come from the last I/B/E/S consensus before the annual earnings announcement. Forecast error (**FERR**) is $|\text{actual EPS} - \text{median forecast}|$ divided by share price. Dispersion (**DISP**) is the standard deviation of forecasts divided by price (requires at least two analysts), and **NUMEST** is the number of analysts. **BHAR** is the buy-and-hold return minus the buy-and-hold CRSP value-weighted market return, measured from the fourth through the fifteenth month after fiscal year-end, that is, after the 10-K containing the SOX 404 report is normally filed [@barber1997detecting]. `r if (has_delist) 'Delisting returns are included in the month when a stock is delisted, with missing performance-related delisting returns set to -30% [@shumway1997delisting]. A firm that delists would contribute its returns up to that month.' else 'A firm that stops trading contributes its returns up to its last trading month.'`
+
+**Controls** follow @doyle2007determinants and @ashbaugh2008effect. SIZE (log total assets), ROA, LOSS (indicator for negative earnings), LEV ((long-term + short-term debt) / assets), GROWTH (sales growth), MTB (market-to-book), RETVOL (standard deviation of monthly returns over the fiscal year). For the returns regressions, we also include log market value, book-to-market (BM), and prior 12-month momentum (MOM). The ratio and return variables (DA, ROA, LEV, GROWTH, MTB, BM, RETVOL, MOM, BHAR, FERR, and DISP) are winsorized at the 1st and 99th percentiles; the accrual-model inputs are winsorized by fiscal year before estimation.
+
+## Descriptive statistics
+
+```{r summary-table}
+sum_vars <- c(abs_da = '|DA|', da = 'DA', mw = 'MW', restate = 'RESTATE',
+              restate_ann = 'RESTATE\\_ANN', size = 'SIZE', roa = 'ROA',
+              loss = 'LOSS', lev = 'LEV', growth = 'GROWTH', mtb = 'MTB',
+              ferr = 'FERR', disp = 'DISP', numest = 'NUMEST',
+              retvol = 'RETVOL', bhar = 'BHAR')
+panel %>%
+  select(all_of(names(sum_vars))) %>%
+  pivot_longer(everything(), names_to = 'var') %>%
+  filter(!is.na(value), is.finite(value)) %>%
+  group_by(var) %>%
+  summarise(N = n(), Mean = mean(value), SD = sd(value),
+            P25 = quantile(value, 0.25), Median = median(value),
+            P75 = quantile(value, 0.75), .groups = 'drop') %>%
+  mutate(var = factor(var, levels = names(sum_vars), labels = sum_vars)) %>%
+  arrange(var) %>%
+  mutate(N = num(N), across(Mean:P75, ~ fmt(.x, 3))) %>%
+  rename(Variable = var) %>%
+  kable(format = 'latex', booktabs = TRUE, escape = FALSE, linesep = '',
+        align = 'lrrrrrr', caption = '\\label{tab:summary}Descriptive statistics') %>%
+  kable_styling(latex_options = c('HOLD_position'), font_size = 9) %>%
+  footnote(general = 'Firm-year panel after merging Audit Analytics with Compustat. Variables are defined in Section 3.5. Ratio and return variables (DA, ROA, LEV, GROWTH, MTB, RETVOL, BHAR, FERR, DISP) are winsorized at the 1st and 99th percentiles.',
+           threeparttable = TRUE)
+```
+
+Table \ref{tab:summary} summarizes the panel variables. Across the sample, `r pct(mw_rate)` of firm-years report a material weakness, while `r pct(res_rate, 2)` of firm-years fall within a later-restated period. `r if (!is.na(overlap2)) paste0('The two signals overlap but are far from identical: ', pct(overlap), ' of material weakness firm-years are also restated years, and ', pct(overlap2), ' of restated years carry a material weakness. ', if (overlap2 < 0.5) 'Many restatements therefore occur in firms whose controls were assessed as effective, which motivates studying both signals jointly.' else 'Most restated years therefore coincide with a reported weakness.') else ''` The median firm is followed by `r fmt(median(panel$numest, na.rm = TRUE), 0)` analysts, and the median absolute discretionary accrual is `r fmt(median(panel$abs_da, na.rm = TRUE), 3)` of lagged total assets.
+
+```{r fig-rates, fig.cap = '\\label{fig:rates}Share of firm-years with a material weakness and share of fiscal years later restated, by fiscal year'}
+mw_by_year %>%
+  select(-n) %>%
+  pivot_longer(-fyear, names_to = 'Indicator', values_to = 'share') %>%
+  ggplot(aes(x = fyear, y = share, color = Indicator)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.6) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  scale_x_continuous(breaks = seq(fy0, fy1, 2)) +
+  labs(x = 'Fiscal year', y = 'Share of firm-years', color = NULL) +
+  theme(legend.position = 'bottom')
+```
+
+Figure \ref{fig:rates} illustrates how both signals evolve over the sample period. The material weakness rate peaks at `r pct(peak_mw[['Material weakness']])` in fiscal `r peak_mw$fyear` and reaches its low of `r pct(low_mw[['Material weakness']])` in fiscal `r low_mw$fyear`. By contrast, the share of later-restated fiscal years naturally tapers off toward the end of the sample because restatements are uncovered with a lag, so a fiscal year from `r fy1` has had less time to be investigated and restated than one from `r fy0`. To prevent this mechanical time trend from distorting our estimates, fiscal year fixed effects are included in all regressions.
+
+# Research Design
+
+To test H1 we estimate, by ordinary least squares regression,
+
+$$
+|DA_{it}| = \beta_0 + \beta_1 MW_{it} + \beta_2 RESTATE_{it} + \gamma' X_{it} + \delta_{t} + \eta_{j} + \varepsilon_{it},
+$$
+
+$X_{it}$ is the vector of controls, $\delta_t$ are fiscal year fixed effects and $\eta_j$ are two-digit SIC industry fixed effects. H1 predicts that $\beta_1 > 0$ and $\beta_2 > 0$. To test H2, the dependent variable is replaced with FERR, DISP, or $\log(1 + NUMEST)$. Analyst following and return volatility are also added as controls, since forecasting is harder for volatile firms. For H3, BHAR is regressed on MW, RESTATE\_ANN, and standard return predictors (size, book-to-market, momentum). Since individual firms appear across multiple years in our panel, residuals are likely correlated within firm. We therefore cluster standard errors by firm [@petersen2009estimating] using the sandwich estimator [@zeileis2020sandwich], and verify robustness using two-way clustering by firm and year.
+
+Finally, drawing on the classification methods, a predictive model is built for the probability that a firm discloses a material weakness. A forecast is only practically useful if it can be made before the outcome is revealed. Since the current year's financial statements are released in the same 10-K as the SOX 404 report, the model uses only last year's accounting numbers, including size, ROA, losses, leverage, growth, $|DA|$, and MW status`r if ('restate_ann' %in% pred_vars) ', as well as any restatement announced during the year' else ''`. The model is trained on fiscal years up to `r params$split_year` and its out-of-sample performance is evaluated on fiscal years `r params$split_year + 1`--`r fy1`, which the model never saw. We benchmark this specification against two alternatives: a simple persistence model that uses only prior-year MW status, and a LASSO logistic regression [@tibshirani1996regression; @friedman2010glmnet] that incorporates industry fixed effects while shrinking uninformative predictors to zero.
+
+# Results
+
+## Univariate comparisons
+
+```{r univariate-table}
+lab <- c(abs_da = '|DA|', da = 'DA', ferr = 'FERR', disp = 'DISP',
+         numest = 'NUMEST', bhar = 'BHAR')
+bind_cols(
+  uni_mw %>% transmute(Variable = lab[var], `MW = 1` = fmt(mean1, 4),
+                       `MW = 0` = fmt(mean0, 4), `Diff. (MW)` = fmt(diff, 4),
+                       `p (MW)` = fmt(p, 3)),
+  uni_res %>% transmute(`Restate = 1` = fmt(mean1, 4), `Restate = 0` = fmt(mean0, 4),
+                        `Diff. (Res.)` = fmt(diff, 4), `p (Res.)` = fmt(p, 3))) %>%
+  kable(format = 'latex', booktabs = TRUE, linesep = '', align = 'lrrrrrrrr',
+        caption = '\\label{tab:uni}Mean comparisons (Welch two-sample t-tests)') %>%
+  kable_styling(latex_options = c('HOLD_position', 'scale_down'), font_size = 9) %>%
+  add_header_above(c(' ' = 1, 'Material weakness' = 4, 'Restated fiscal year' = 4)) %>%
+  footnote(general = sprintf('Number of firm-years: MW = 1: %s; Restate = 1: %s. p-values from Welch t-tests of equal means.',
+                             num(sum(panel$mw)), num(sum(panel$restate))),
+           threeparttable = TRUE)
+```
+
+Table \ref{tab:uni} contains comparisons of means between groups using Welch two-sample t-test. The mean value of the absolute discretionary accruals, $|DA|$, is `r fmt(u(uni_mw, 'abs_da', 'mean1'), 4)` for material-weakness firm-years and `r fmt(u(uni_mw, 'abs_da', 'mean0'), 4)` for non-material-weakness firm-years (p `r pv(u(uni_mw, 'abs_da', 'p'))`). For restated years, the mean value of $|DA|$ is `r fmt(u(uni_res, 'abs_da', 'mean1'), 4)` against `r fmt(u(uni_res, 'abs_da', 'mean0'), 4)` (p `r pv(u(uni_res, 'abs_da', 'p'))`). The mean forecast error is `r fmt(u(uni_mw, 'ferr', 'mean1'), 4)` for material-weakness firms and `r fmt(u(uni_mw, 'ferr', 'mean0'), 4)` for the remaining (p `r pv(u(uni_mw, 'ferr', 'p'))`). The average number of analysts covering material-weakness firms is `r fmt(u(uni_mw, 'numest', 'mean1'), 1)` against `r fmt(u(uni_mw, 'numest', 'mean0'), 1)` for other firms. These raw differences confound the effect of weak controls with systematic differences between material-weakness firms and other firms [@doyle2007determinants]. The following regressions control for these differences.
+
+```{r fig-box, fig.cap = '\\label{fig:box}Distribution of absolute discretionary accruals by material weakness and restatement status', fig.height = 3.2}
+grp_order <- c('Neither', 'MW only', 'Restated only', 'MW and restated')
+em_df %>%
+  mutate(Group = case_when(mw == 1 & restate == 1 ~ 'MW and restated',
+                           mw == 1 ~ 'MW only',
+                           restate == 1 ~ 'Restated only',
+                           TRUE ~ 'Neither')) %>%
+  add_count(Group) %>%
+  mutate(rank  = match(Group, grp_order),
+         Group = fct_reorder(sprintf('%s\n(n = %s)', Group, num(n)), rank)) %>%
+  ggplot(aes(x = Group, y = abs_da)) +
+  geom_boxplot(outlier.shape = NA, fill = 'grey85') +
+  stat_summary(fun = mean, geom = 'point', shape = 18, size = 3, color = 'firebrick') +
+  coord_cartesian(ylim = c(0, quantile(em_df$abs_da, 0.95))) +
+  labs(x = NULL, y = '|Discretionary accruals|',
+       caption = 'Diamonds mark group means; y-axis truncated at the 95th percentile.')
+```
+
+## Internal control weaknesses, restatements, and earnings management (H1)
+
+```{r em-table, results = 'asis'}
+lk_em <- c(mw = 'MW', restate = 'RESTATE', size = 'SIZE', roa = 'ROA', loss = 'LOSS',
+           lev = 'LEV', growth = 'GROWTH', mtb = 'MTB')
+rows <- cov_rows(em_models, names(lk_em), lk_em)
+s <- sg(em_models, em_vc)
+stargazer(em_models, coef = s$coef, se = s$se, p = s$p,
+  t.auto = FALSE, p.auto = FALSE,
+  keep = rows$keep, order = rows$keep, covariate.labels = rows$labels,
+  dep.var.labels = c('|DA|', 'Signed DA'),
+  add.lines = list(c('Year FE', rep(yes, 4)), c('Industry FE', rep(yes, 4))),
+  omit.stat = c('f', 'ser'), header = FALSE, no.space = TRUE, align = TRUE,
+  digits = 4, font.size = 'small', table.placement = 'H',
+  title = 'Material weaknesses, restatements, and discretionary accruals',
+  label = 'tab:em',
+  notes = 'Standard errors clustered by firm in parentheses.',
+  notes.append = TRUE)
+```
+
+Table \ref{tab:em} provides results from the tests most relevant to H1. In column (3), where both indicators are included, the coefficient of MW is `r fmt(k_mw_em['b'], 4)` (clustered s.e. `r fmt(k_mw_em['se'], 4)`), which is `r sig_text(k_mw_em['p'])`. This is `r pct(k_mw_em['b'] / mean_absda)` of the estimation-sample mean of $|DA|$ (`r fmt(mean_absda, 4)`). The coefficient of RESTATE is `r fmt(k_res_em['b'], 4)` (s.e. `r fmt(k_res_em['se'], 4)`), which is `r sig_text(k_res_em['p'])`, or `r pct(k_res_em['b'] / mean_absda)` of the mean. Hence, the material-weakness evidence `r verdict(k_mw_em, 'H1')`, and the restatement evidence `r verdict_res(k_res_em, 'H1')`. Since both coefficients are estimated simultaneously in the same regression, they express the differential relationship controlling for the other signal. A comparison of columns (1)--(3) shows that adding the second signal `r ifelse(max(abs(coef(m_em3)[['mw']] - coef(m_em1)[['mw']]), abs(coef(m_em3)[['restate']] - coef(m_em2)[['restate']])) < 0.001, 'leaves the first coefficient essentially unchanged, which is consistent with the two signals mostly concerning different firm-years', 'changes the first coefficient noticeably, which suggests that the two signals overlap')`.
+
+In the case of column (4), signed DA is used. The MW coefficient equals `r fmt(k_mw_sgn['b'], 4)` (`r sig_text(k_mw_sgn['p'])`) and the RESTATE coefficient is equal to `r fmt(k_res_sgn['b'], 4)` (`r sig_text(k_res_sgn['p'])`). `r if (is_sig(k_res_sgn['p']) && k_res_sgn['b'] > 0) 'The positive signed coefficient for restated years indicates that misstated periods are characterised by income-increasing accruals, consistent with @dechow2011predicting.' else 'The signed results indicate that the relation between these signals and accruals is not concentrated in income-increasing accruals, which is consistent with weak controls producing noisier accruals in both directions rather than one-directional manipulation [@doyle2007accruals].'` `r if (coef(m_em3)[['size']] < 0 && coef(m_em3)[['growth']] > 0) 'Smaller and faster-growing firms show higher absolute accruals, which underscores the importance of controlling for such characteristics.' else 'The control variables are related to absolute accruals, which underscores the importance of controlling for them.'`
+
+## Analyst forecasting difficulty (H2)
+
+```{r an-table, results = 'asis'}
+lk_an <- c(mw = 'MW', restate = 'RESTATE', log_numest = 'log(1 + NUMEST)',
+           size = 'SIZE', roa = 'ROA', loss = 'LOSS', lev = 'LEV', mtb = 'MTB',
+           retvol = 'RETVOL')
+rows <- cov_rows(an_models, names(lk_an), lk_an)
+s <- sg(an_models, an_vc)
+stargazer(an_models, coef = s$coef, se = s$se, p = s$p,
+  t.auto = FALSE, p.auto = FALSE,
+  keep = rows$keep, order = rows$keep, covariate.labels = rows$labels,
+  dep.var.labels = c('FERR', 'DISP', 'log(1 + NUMEST)'),
+  add.lines = list(c('Year FE', rep(yes, 3)), c('Industry FE', rep(yes, 3))),
+  omit.stat = c('f', 'ser'), header = FALSE, no.space = TRUE, align = TRUE,
+  digits = 4, font.size = 'small', table.placement = 'H',
+  title = 'Material weaknesses, restatements, and analyst forecasts',
+  label = 'tab:an',
+  notes = 'Standard errors clustered by firm in parentheses.',
+  notes.append = TRUE)
+```
+
+Table \ref{tab:an} describes the analyst test. The MW coefficient of the forecast error (column 1) equals `r fmt(k_mw_fe['b'], 4)` (`r sig_text(k_mw_fe['p'])`, `r pct(k_mw_fe['b'] / mean_ferr)` of the mean forecast error), while the coefficient of the RESTATE is `r fmt(k_res_fe['b'], 4)` (`r sig_text(k_res_fe['p'])`). The MW coefficient of the dispersion (column 2) equals `r fmt(k_mw_di['b'], 4)` (`r sig_text(k_mw_di['p'])`, `r pct(k_mw_di['b'] / mean_disp)` of the mean) and the coefficient of the RESTATE is `r fmt(k_res_di['b'], 4)` (`r sig_text(k_res_di['p'])`). Column (3) shows that material weakness firms attract `r ifelse(k_mw_ne['b'] > 0, 'more', 'fewer')` analysts (the coefficient equals `r fmt(k_mw_ne['b'], 3)`, `r sig_text(k_mw_ne['p'])`) than other firms, which corresponds to approximately `r pct(abs(exp(k_mw_ne['b']) - 1))` `r ifelse(k_mw_ne['b'] > 0, 'higher', 'lower')` analyst following, which is measured as 1 + NUMEST.
+
+In general, the evidence of forecast-error for material weaknesses `r verdict(k_mw_fe, 'H2')` and the restatements evidence `r verdict_res(k_res_fe, 'H2')`; however, the dispersion evidence for material weaknesses `r verdict(k_mw_di, 'H2')`. Return volatility is an important predictor of error and dispersion, which suggests that fundamental business uncertainty, and not only accounting problems, explains part of the difficulty analysts experience. This is why controlling for return volatility matters when interpreting the MW and RESTATE coefficients. In addition, column (3) is a reminder of a selection problem: analysts choose the firms they cover, so the forecast-error results apply to firms that were covered despite weak controls.
+
+## Market pricing of material weaknesses (H3)
+
+```{r rt-table, results = 'asis'}
+lk_rt <- c(mw = 'MW', restate_ann = 'RESTATE\\_ANN', log_mve = 'log(MVE)',
+           bm = 'BM', mom = 'MOM')
+rows <- cov_rows(rt_models, names(lk_rt), lk_rt)
+s <- sg(rt_models, rt_vc)
+stargazer(rt_models, coef = s$coef, se = s$se, p = s$p,
+  t.auto = FALSE, p.auto = FALSE,
+  keep = rows$keep, order = rows$keep, covariate.labels = rows$labels,
+  dep.var.labels = 'BHAR (months +4 to +15)',
+  column.labels = c('All', 'All', 'Price $\\geq$ \\$5', 'Full 12 months'),
+  add.lines = list(c('Year FE', rep(yes, 4)), c('Industry FE', rep(yes, 4))),
+  omit.stat = c('f', 'ser'), header = FALSE, no.space = TRUE, align = TRUE,
+  digits = 4, font.size = 'small', table.placement = 'H',
+  title = 'Material weaknesses and subsequent market-adjusted returns',
+  label = 'tab:rt',
+  notes = 'Standard errors clustered by firm in parentheses.',
+  notes.append = TRUE)
+```
+
+```{r fig-car, fig.cap = '\\label{fig:car}Average cumulative market-adjusted return in the 12 months after the SOX 404 disclosure window opens (month 1 = fourth month after fiscal year-end); firm-years with a complete 12-month window in the returns sample'}
+car_df <- post_monthly %>%
+  semi_join(ret_df %>% filter(n_post == 12), by = c('gvkey', 'fyear')) %>%
+  inner_join(panel %>% select(gvkey, fyear, mw), by = c('gvkey', 'fyear')) %>%
+  arrange(gvkey, fyear, k) %>%
+  group_by(gvkey, fyear) %>%
+  mutate(cum_ar = cumprod(1 + ret) - cumprod(1 + vwretd)) %>%
+  group_by(k) %>%
+  mutate(cum_ar = winsorize(cum_ar)) %>%       # same 1%/99% rule as the regressions
+  group_by(k, Group = if_else(mw == 1, 'Material weakness', 'No material weakness')) %>%
+  summarise(cum_ar = mean(cum_ar), .groups = 'drop')
+car_gap <- car_df %>%
+  filter(k == 12) %>%
+  summarise(gap = cum_ar[Group == 'Material weakness'] -
+              cum_ar[Group == 'No material weakness']) %>%
+  pull(gap)
+car_df %>%
+  ggplot(aes(x = k, y = cum_ar, color = Group)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', color = 'grey50') +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.4) +
+  scale_x_continuous(breaks = 1:12) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = 'Months after window start', y = 'Mean cumulative BHAR', color = NULL) +
+  theme(legend.position = 'bottom')
+```
+
+Table \ref{tab:rt} and Figure \ref{fig:car} examine the returns. After controlling for size, book-to-market ratio, and momentum, the MW coefficient in column (2) is equal to `r fmt(k_mw_rt['b'], 4)`, which amounts to `r fmt(100 * k_mw_rt['b'], 2)` percentage points of market-adjusted return over twelve months, and is `r sig_text(k_mw_rt['p'])`. The coefficient of restatement announcement in the fiscal year is `r fmt(k_ra_rt['b'], 4)` (`r sig_text(k_ra_rt['p'])`). In column (3), stocks with price below \$5 at the end of fiscal year have been excluded because of more volatile returns and high transaction costs. The MW coefficient is `r fmt(k_mw_rt5['b'], 4)` (`r sig_text(k_mw_rt5['p'])`). Column (4) restricts the sample to firm-years with a full twelve-month window, and the MW coefficient is `r fmt(k_mw_rt12['b'], 4)` (`r sig_text(k_mw_rt12['p'])`). Figure \ref{fig:car} shows the monthly accumulation of the difference. By month 12, the cumulative return difference between the two groups is `r fmt(100 * car_gap, 1)` percentage points before controls.
+
+`r if (!is_sig(k_mw_rt['p'])) 'The absence of a significant post-disclosure return difference is consistent with the market incorporating the information in SOX 404 reports by the time they are filed, in line with @beneish2008internal, who find no significant reaction to Section 404 disclosures. Under H3, this is evidence against systematic mispricing.' else if (k_mw_rt['b'] < 0) paste0('A significant negative return difference after the disclosure is difficult to reconcile with full and immediate pricing of the information and is consistent with investors underreacting to SOX 404 reports. It is unlikely to reflect compensation for risk: @ashbaugh2009risk show that weak-control firms have a higher cost of equity, which would predict higher, not lower, expected returns. ', if (is_sig(k_mw_rt5['p'])) paste0('The result survives the exclusion of low-priced stocks, so it is not only a feature of the smallest, hardest-to-trade firms', if (abs(k_mw_rt5['b']) < 0.75 * abs(k_mw_rt['b'])) paste0(', although the coefficient shrinks to ', fmt(100 * k_mw_rt5['b'], 2), ' percentage points, so a sizeable part of the full-sample difference does come from low-priced stocks') else '', '. ') else 'Because the result weakens once low-priced stocks are excluded, much of it may come from small, hard-to-trade firms, where an apparent anomaly is difficult to exploit. ', 'A twelve-month return window is long, however, and other news released during the year may also play a role.') else 'A significant positive return difference after the disclosure is consistent with material weakness firms bearing additional risk that commands a higher expected return, in line with the higher cost of equity documented by @ashbaugh2009risk, rather than with a simple story of investor underreaction.'`
+
+## Predicting material weaknesses
+
+```{r logit-table}
+lk_pred <- c(`(Intercept)` = 'Intercept', mw_lag = 'MW (t-1)',
+             restate_ann = 'RESTATE\\_ANN (year t)', size_lag = 'SIZE (t-1)',
+             roa_lag = 'ROA (t-1)', loss_lag = 'LOSS (t-1)', lev_lag = 'LEV (t-1)',
+             growth_lag = 'GROWTH (t-1)', abs_da_lag = '|DA| (t-1)')
+co <- coeftest(reglogit, vcov. = logit_vc)
+tibble(term = rownames(co), b = co[, 1], se = co[, 2], z = co[, 3], p = co[, 4]) %>%
+  transmute(Variable = unname(lk_pred[term]), Coefficient = fmt(b, 3),
+            `Std. error` = fmt(se, 3), z = fmt(z, 2), `p-value` = fmt(p, 3),
+            `Odds ratio` = fmt(exp(b), 3)) %>%
+  kable(format = 'latex', booktabs = TRUE, escape = FALSE, linesep = '',
+        align = 'lrrrrr',
+        caption = sprintf('\\label{tab:logit}Logit model of a material weakness, estimated on fiscal years %d--%d',
+                          min(train$fyear), max(train$fyear))) %>%
+  kable_styling(latex_options = c('HOLD_position'), font_size = 9) %>%
+  footnote(general = sprintf('Coefficients are log-odds; odds ratio = exp(coefficient). Standard errors clustered by firm. N = %s firm-years (%s with a material weakness).',
+                             num(nrow(train)), num(sum(train$mw))),
+           threeparttable = TRUE)
+```
+
+The logit model is reported in Table \ref{tab:logit} based on `r num(nrow(train))` observations of training firm-years. Material weakness detected in the prior year is the strongest predictor (odds ratio equals to `r fmt(exp(coef(reglogit)[['mw_lag']]), 2)`), as weaknesses tend to persist and take time to fix [@ashbaugh2008effect]. In agreement with @doyle2007determinants, larger firms are less likely to report a weakness (odds ratio for SIZE equals to `r fmt(exp(coef(reglogit)[['size_lag']]), 3)`, i.e., every one-unit increase in log assets changes the odds by `r pct(exp(coef(reglogit)[['size_lag']]) - 1)`). In addition, loss firms are `r ifelse(coef(reglogit)[['loss_lag']] > 0, 'more', 'less')` likely to report one (odds ratio equals to `r fmt(exp(coef(reglogit)[['loss_lag']]), 3)`).
+
+```{r fig-roc, fig.cap = '\\label{fig:roc}Hold-out ROC curves for the three material weakness models', fig.width = 4.8, fig.height = 4.4}
+roc_line <- function(r, label) {
+  tibble(fpr = 1 - r$specificities, tpr = r$sensitivities,
+         Model = sprintf('%s, AUC = %.3f', label, as.numeric(auc(r))))
+}
+bind_rows(roc_line(roc_naive, 'Naive (prior-year MW)'),
+          roc_line(roc_test,  'Logit'),
+          roc_line(roc_lasso, 'LASSO logit')) %>%
+  arrange(Model, fpr, tpr) %>%
+  ggplot(aes(x = fpr, y = tpr, color = Model)) +
+  geom_abline(linetype = 'dashed', color = 'grey50') +
+  geom_step(linewidth = 0.7) +
+  coord_equal() +
+  labs(x = 'False positive rate (1 - specificity)',
+       y = 'True positive rate (sensitivity)', color = NULL) +
+  theme(legend.position = 'bottom', legend.direction = 'vertical')
+```
+
+```{r perf-table}
+perf_tab %>%
+  mutate(across(AUC, ~ fmt(.x, 3)), across(Sensitivity:Accuracy, ~ pct(.x))) %>%
+  kable(format = 'latex', booktabs = TRUE, linesep = '', align = 'lrrrrr',
+        caption = sprintf('\\label{tab:perf}Out-of-sample performance, fiscal years %d--%d',
+                          min(test$fyear), max(test$fyear))) %>%
+  kable_styling(latex_options = c('HOLD_position'), font_size = 9) %>%
+  footnote(general = sprintf('A firm-year is classified as a predicted weakness when its predicted probability exceeds the training base rate (%s). Always predicting "no weakness" would be %s accurate.',
+                             pct(cutoff), pct(nir)),
+           threeparttable = TRUE)
+```
+
+The performance of the models in hold-out years is analyzed in Figure \ref{fig:roc} and Table \ref{tab:perf}. The logit model demonstrates an AUC of `r fmt(as.numeric(auc(roc_train)), 3)` for training data and `r fmt(auc_test, 3)` for the hold-out sample; hence, `r ifelse(auc_test >= 0.7, 'it discriminates well', 'it discriminates only modestly')` between firms that will and will not report a weakness, even for years that were not part of training. The naive model that uses only last year's MW status obtains an AUC of `r fmt(as.numeric(auc(roc_naive)), 3)`. The difference to the full logit is `r ifelse(p_delong < 0.05, 'statistically significant', 'not statistically significant')` (DeLong test, p `r pv(p_delong)`). `r ifelse(p_delong < 0.05, 'This indicates that accounting variables add information beyond simple persistence.', 'This indicates that accounting variables add little beyond simple persistence.')` The LASSO model, which keeps `r n_lasso_vars` of its candidate predictors, has an AUC of `r fmt(as.numeric(auc(roc_lasso)), 3)`; thus, it implies that adding industry information `r ifelse(as.numeric(auc(roc_lasso)) - auc_test > 0.01, 'improves', 'does not materially improve')` prediction. Having used the threshold of `r pct(cutoff)` to classify the firm as high-risk, the logit achieves a sensitivity of `r pct(sens)` and specificity of `r pct(spec)`. Accuracy is not the best metric here since a constant prediction of "no weakness" would result in `r pct(nir)` accuracy.
+
+## Robustness
+
+```{r rb-table, results = 'asis'}
+lk_rb <- c(mw = 'MW', restate = 'RESTATE', restate_fraud = 'RESTATE (fraud)',
+           restate_nonfraud = 'RESTATE (non-fraud)', count_weak_hi = 'Two or more weaknesses',
+           size = 'SIZE', roa = 'ROA', loss = 'LOSS', lev = 'LEV', growth = 'GROWTH',
+           mtb = 'MTB')
+rows <- cov_rows(rb_models, names(lk_rb), lk_rb)
+s <- sg(rb_models, rb_vc)
+stargazer(rb_models, coef = s$coef, se = s$se, p = s$p,
+  t.auto = FALSE, p.auto = FALSE,
+  keep = rows$keep, order = rows$keep, covariate.labels = rows$labels,
+  dep.var.labels = '|DA|',
+  column.labels = c(if (fraud_ok) 'Fraud split' else 'Severity', 'FY2010 onward',
+                    'Two-way cluster'),
+  add.lines = list(c('Year FE', rep(yes, 3)), c('Industry FE', rep(yes, 3)),
+                   c('Clustering', '\\multicolumn{1}{c}{Firm}', '\\multicolumn{1}{c}{Firm}',
+                     '\\multicolumn{1}{c}{Firm \\& year}')),
+  omit.stat = c('f', 'ser'), header = FALSE, no.space = TRUE, align = TRUE,
+  digits = 4, font.size = 'small', table.placement = 'H',
+  title = 'Robustness tests for the earnings management results',
+  label = 'tab:rb', notes = 'Standard errors in parentheses.', notes.append = TRUE)
+```
+
+Table \ref{tab:rb} reports three robustness checks. `r if (fraud_ok) paste0('First, following @hennes2008importance, we split restatements into those involving fraud (irregularities) and all others (errors). The fraud coefficient is ', fmt(k_fraud['b'], 4), ' (', sig_text(k_fraud['p']), ') and the non-fraud coefficient is ', fmt(k_nonfr['b'], 4), ' (', sig_text(k_nonfr['p']), '). ', if (abs(k_fraud['b']) > abs(k_nonfr['b'])) 'The larger magnitude for fraud restatements is consistent with intentional misreporting being reflected more strongly in accruals, although fraud cases are rare and their coefficient is estimated less precisely.' else 'The magnitudes do not suggest that fraud restatements drive the restatement result, although fraud cases are rare and their coefficient is estimated imprecisely.') else paste0('First, the sample contains too few fraud-related restatements to split restatements into irregularities and errors as in @hennes2008importance. ', if (is.na(k_multi['b'])) 'The number of reported weaknesses is not available in our extract either, so column (1) repeats the main specification. ' else paste0('Instead we examine the severity of control problems: firm-years reporting two or more weaknesses have a coefficient of ', fmt(k_multi['b'], 4), ' (', sig_text(k_multi['p']), ') incremental to the MW indicator.'))` Secondly, when the financial crisis years (2008--2009) is excluded, the value of the MW coefficient stays at `r fmt(k_mw_post['b'], 4)` (`r sig_text(k_mw_post['p'])`). Thirdly, for clustering by both firm and year in order to control for correlation between firms in the same year, it gives an MW standard error of `r fmt(k_mw_2w['se'], 4)` and the coefficient is `r sig_text(k_mw_2w['p'])`.
+
+# Discussion and Limitations
+
+**What is learnt:** The material weakness evidence on accruals `r verdict(k_mw_em, 'H1')`, and the restatement evidence `r verdict_res(k_res_em, 'H1')`. `r if (is_sig(k_mw_em['p']) && k_mw_em['b'] > 0) 'This replicates, in a more recent sample, the central finding of @doyle2007accruals and @ashbaugh2008effect that weak internal controls are associated with lower-quality accruals.' else 'Unlike @doyle2007accruals and @ashbaugh2008effect, who studied the first years of SOX 404, we do not find a robust association in our later sample. One explanation is that, as SOX matured, material weaknesses became increasingly concentrated in specific accounts rather than company-wide controls, weakening their relation to firm-level accruals.'` Concerning the role of analysts, the evidence on material weaknesses and forecast errors `r verdict(k_mw_fe, 'H2')`, `r ifelse(is_sig(k_mw_fe['p']) && k_mw_fe['b'] > 0, 'consistent with the idea', 'which contrasts with the idea')` [@lang1996corporate; @feng2009internal] that poor information affects earnings predictability. In terms of stock market prices, `r if (!is_sig(k_mw_rt['p'])) 'we find no reliable post-disclosure return difference, suggesting that investors price SOX 404 information when it is released.' else 'we find a significant post-disclosure return difference, which deserves caution and further investigation before it is interpreted as mispricing.'` Finally, material weaknesses can be predicted using publicly available information due to their persistence over years.
+
+**Caveats in interpretation:** The findings reflect associations and not causality. Material weaknesses need not cause earnings management, as both could be driven by the same omitted variable, such as poor management quality or a complicated business model. Fixed industry and year effects combined with controls help to deal with this problem but do not eliminate it entirely. Moreover, RESTATE identifies misstated years only retrospectively; therefore, it captures how accruals behaved in those years rather than what investors knew in real time. To alleviate this limitation, the announcement-based RESTATE\_ANN is employed in the returns and prediction tests.
+
+**Measurement limitations:** Firstly, discretionary accruals based on Jones-type models are noisy and can confuse normal accruals with discretionary ones, especially for growth firms [@dechow2010understanding]. Secondly, the analyst forecast errors are divided by price, which makes the errors larger for cheap stocks. This problem is mitigated by requiring a price of at least one dollar and by using the I/B/E/S price, which is adjusted for splits just like the forecasts. Thirdly, `r if (has_delist) 'although we include delisting returns, the -30% replacement value for missing performance-related delisting returns is an approximation' else 'we do not incorporate CRSP delisting returns, so BHAR may be overstated for firms that delist for performance reasons during the return window'`. Fourthly, for non-accelerated filers the MW variable is based on management's report, without auditor attestation. Therefore, the true number of weaknesses is underestimated, which means that some firm-years with MW = 0 have undisclosed weaknesses. This will make estimates of MW coefficients biased towards zero. Fifthly, there could be firm-years not covered by Audit Analytics and Compustat (Table \ref{tab:dq}).
+
+**Extensions.** With more time, account level weaknesses and firm level weaknesses could be differentiated according to @doyle2007accruals, and could be distinguished between audited reports and management reports. Moreover, the improvement of accrual quality after remediation could be investigated, similar to @ashbaugh2008effect. Furthermore, short-window market reactions around 8-K announcement of restatement could be analyzed, based on daily CRSP data, as in @palmrose2004determinants.
+
+# How R is Applied
+
+All data management and analysis in this report was done in R [@rcore2026], and the report was written using R Markdown [@xie2018rmarkdown], such that all the figures, tables and statistics are produced from the raw data via knitting a single document. The workflow follows the steps taught in the course:
+
+1. **Data access:** The `DBI` and `RPostgres` packages connect to WRDS PostgreSQL server and run SQL queries. The filtering (such as Compustat's standard `INDL/STD/D/C` screen) and taking the latest I/B/E/S consensus before each earnings announcement (using PostgreSQL's `distinct on`) are done in the server to avoid downloading the extra rows. As the names of the database tables and columns may vary depending on the WRDS version, the code first asks for `information_schema` and maps column names explicitly. The WRDS login is taken from environment variables using `Sys.getenv()`; hence, there are no passwords in the source code. The raw extracts are saved as `.rds` files so that one does not need to reconnect for the further re-execution of the analysis.
+2. **Data cleaning and manipulation:** `Tidyverse` is used [@wickham2019tidyverse], with the emphasis on `dplyr` verbs (e.g. `filter`, `mutate`, `group_by`, `summarise`) and `lubridate` for dates handling. Some small helper functions transform identifiers and dates received in heterogeneous formats from various WRDS tables. The lagged variables are calculated only if fiscal years are consecutive, and continuous variables are Winsorized using a dedicated function.
+3. **Merging and validation:** The four databases are connected with the help of `inner_join`, `left_join` and `semi_join`. Since the identifier mappings are valid for certain periods of time, the `dplyr`'s `join_by()` with inequality conditions is used (for instance, `datadate >= linkdt, datadate <= linkenddt`, or an overlap between the fiscal year and restated period). In this way, the "be careful with merge variables" problem discussed in class is handled: a join on the firm identifier alone would lead to a many-to-many merge and artificially increase the number of rows, so each join also carries a time condition. The helper function stops knitting if some merging produces duplicated firm-years, and Table \ref{tab:dq} provides the match rates for all the links.
+4. **Estimation:** The discretionary accruals are estimated using `lm()` in grouped `mutate()` calls (one regression per industry-year). Panel regressions are performed using `lm()` with factor fixed effects, and the clustered standard errors are calculated using `sandwich::vcovCL()` and tested with `lmtest::coeftest()`. The material weakness classifiers are estimated using `glm(family = binomial())` and `glmnet::cv.glmnet()` [@friedman2010glmnet] with firm-level cross-validation folds, while `pROC` [@robin2011proc] calculates ROC curves, AUCs and the DeLong test, and `caret::confusionMatrix()` [@kuhn2008building] calculates sensitivity, specificity and precision.
+5. **Reporting:** Tables are produced using `knitr::kable()` and `kableExtra`, regression tables are generated with `stargazer` [@hlavac2022stargazer] with the clustered standard errors and p-values, and figures are plotted with `ggplot2`. The numerical values referenced in the text are inserted via the inline R code so that the narrative is updated automatically as the data changes. The main results are saved in the file read by the poster; hence, the report and the poster always have consistent figures.
+
+# Conclusion
+
+This report investigates material weaknesses and restatements in a merged Audit Analytics--Compustat--CRSP--I/B/E/S panel covering `r num(nrow(panel))` firm-years for fiscal years `r fy0`--`r fy1`. The evidence on discretionary accruals for the material weaknesses `r verdict(k_mw_em, 'H1')`, and the evidence on restatements `r verdict_res(k_res_em, 'H1')`. The evidence on analysts' forecast errors for the material weaknesses `r verdict(k_mw_fe, 'H2')`. Firms with material weaknesses show a market-adjusted return difference of `r fmt(100 * k_mw_rt['b'], 2)` percentage points over the following twelve months, which is `r sig_text(k_mw_rt['p'])`. The logit model based only on the pre-SOX 404 report information has an out-of-sample area under ROC curve (AUC) of `r fmt(auc_test, 3)` for predicting the future ineffective-ICFR conclusion. Apart from the substantive findings, the project shows that the most difficult part of empirical accounting research is not the regression analysis but the careful creation and verification of the multi-source dataset, and R made the whole project transparent and reproducible.
+
+\newpage
+
+# References {-}
+
+::: {#refs}
+:::
+
+\newpage
+
+# Appendix: R Code {-}
+
+The complete code used to produce this report is reproduced below. The data are downloaded from WRDS on the first run and cached in the `data/` folder; later runs reuse the cached files. The WRDS login is read from environment variables and does not appear in the code.
+
+\footnotesize
+
+```{r appendix-code, ref.label = setdiff(knitr::all_labels(), 'appendix-code'), echo = TRUE, eval = FALSE}
+```
+
+\normalsize
